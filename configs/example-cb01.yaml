@@ -1,0 +1,51 @@
+# Example device config: Upsy Desky (ESP32) driving an AOKE WP-CB01 control box.
+# Wiring and protocol notes are in configs/desks/cb01.yaml.
+esphome:
+  name: standing-desk-cb01
+  friendly_name: "Standing Desk"
+  min_version: "2024.6.0"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+packages:
+  standing_desk: github://tjhorner/esphome-standing-desk/configs/template-serial.yaml
+  desk_config: github://tjhorner/esphome-standing-desk/configs/desks/cb01.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  # Keep the logger on UART0 (USB serial). With baud_rate 0 ESPHome gives
+  # UART0 to the first uart: bus, i.e. the desk box line becomes the ESP-IDF
+  # console, and on the ESP32 a software restart leaves the GPIO matrix intact,
+  # so the ROM/bootloader boot banner is sent to the box at 115200 baud and it
+  # reads as key presses (desk twitches down, then ASt/E04).
+  baud_rate: 115200
+
+api:
+
+ota:
+  - platform: esphome
+    # Flash writes stall every task long enough for the box to show E04, so
+    # the box line is parked low (which the box ignores) for the whole update.
+    # A successful update goes straight into the restart, still parked.
+    on_begin:
+      - lambda: |-
+          standing_desk_height::cb01_box_stream().release();
+          standing_desk_height::cb01_box_stream().park();
+    on_error:
+      - lambda: standing_desk_height::cb01_box_stream().unpark();
+
+button:
+  - platform: restart
+    name: "Restart"
+
+light:
+  - platform: status_led
+    name: "Status LED"
+    pin: GPIO23
+    restore_mode: RESTORE_DEFAULT_ON

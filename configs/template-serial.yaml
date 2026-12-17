@@ -1,0 +1,453 @@
+# Template for desks whose keypad talks to the control box over UART instead of
+# discrete button lines. Written for, and so far only tested with, the AOKE
+# WP-CB01 box (configs/desks/cb01.yaml). ESP32 only. The ESP sits BETWEEN keypad and box:
+#
+#   box TX    --> ESP RX (height decode)      and --> keypad (display passthrough)
+#   keypad TX --> ESP RX only (never straight to the box)
+#   ESP TX    --> box RX (relayed keypad bytes + injected commands)
+#
+# The box needs a frame from the keypad every 10 ms, so the ESP generates that
+# stream itself: the key held on the keypad if there is one, else a key pressed
+# from Home Assistant, else the "no key" frame. Commands are hex strings
+# supplied via the serial_desk_cmd_* substitutions (see configs/desks/cb01.yaml).
+#
+# Required substitutions: standing_desk_box_tx_pin, standing_desk_box_rx_pin,
+# standing_desk_keypad_tx_pin, standing_desk_backlight_pin,
+# standing_desk_min_height, standing_desk_max_height (in standing_desk_height_units),
+# standing_desk_display_min_in/_max_in, standing_desk_display_min_cm/_max_cm
+#
+# Units: standing_desk_height_units ("cm" or "in") is what Home Assistant gets,
+# for the height, the target and the move tolerances alike. The desk's own
+# display may be set to either; readings are recognised by range and converted.
+#
+# Backlight line: the box switches a separate line HIGH while a key is held
+# (keypad backlight/lamp supply, box -> keypad). It must pass straight through
+# to the keypad and must never be driven by the ESP; it is only sensed.
+
+external_components:
+  - source: github://tjhorner/esphome-standing-desk
+    components: [ standing_desk_height ]
+
+# ESP-IDF 5.4+ can leave UART pins in a state where RX never receives
+# (esphome/esphome#11038); resetting the pins before the UART driver claims
+# them is the known workaround.
+esphome:
+  # Shutdown hooks run in reverse setup order, so 990 runs just before the
+  # UARTs (1000) are shut down: the stream task parks the box line low and
+  # latches it there until the firmware is back up (a silent idle-high line
+  # makes the box drive the desk up).
+  on_shutdown:
+    - priority: 990
+      then:
+        - lambda: standing_desk_height::cb01_box_stream().park_for_reset();
+    # ...and 1100 runs just after them: the pin becomes a plain low output,
+    # which is what actually carries the low level through the restart.
+    - priority: 1100
+      then:
+        - lambda: standing_desk_height::cb01_box_stream().drive_low_for_reset();
+  on_boot:
+    - priority: 1001
+      then:
+        - lambda: |-
+            gpio_reset_pin((gpio_num_t) ${standing_desk_box_tx_pin});
+            gpio_reset_pin((gpio_num_t) ${standing_desk_box_rx_pin});
+            gpio_reset_pin((gpio_num_t) ${standing_desk_keypad_tx_pin});
+    # After the UARTs are up (setup priority 1000): hand the box line to the
+    # stream task. From here on nothing else may write desk_box_uart or read
+    # desk_keypad_uart.
+    - priority: 990
+      then:
+        - lambda: |-
+            standing_desk_height::cb01_box_stream().start(
+                id(desk_box_uart).get_hw_serial_number(),
+                id(desk_keypad_uart).get_hw_serial_number(),
+                ${standing_desk_box_rx_pin},
+                standing_desk_height::parse_hex_bytes("${serial_desk_cmd_release}"),
+                ${serial_desk_frame_period_ms}, ${serial_desk_keypad_timeout_ms});
+
+substitutions:
+  desk_height_name: "Desk Height"
+  target_desk_height_name: "Target Desk Height"
+  standing_desk_height_units: "in"
+  standing_desk_variant: "cb01"
+  standing_desk_box_tx_inverted: "false"
+  standing_desk_box_rx_inverted: "false"
+  standing_desk_keypad_tx_inverted: "false"
+  standing_desk_height_tolerance: "0.3"     # already there: don't move at all
+  standing_desk_stop_early: "0.5"           # release this far before the target; the desk coasts the rest
+  standing_desk_move_timeout_ms: "30000"
+
+  # Handset -> box command frames, as hex strings ("A5 00 20 DF FF"). Empty = not configured.
+  serial_desk_cmd_up: ""
+  serial_desk_cmd_down: ""
+  serial_desk_cmd_m1: ""
+  serial_desk_cmd_m2: ""
+  serial_desk_cmd_m3: ""
+  serial_desk_cmd_m4: ""
+  serial_desk_cmd_m: ""                  # "memory" key, used to store presets
+  serial_desk_cmd_release: ""            # "no key" frame sent after a press
+  serial_desk_cmd_repeat_ms: "10ms"      # resend period while "holding" a key
+  serial_desk_press_ms: "150"            # how long a tap holds a key
+  serial_desk_reset_hold_ms: "15000"     # "hold down until it rebounds" for the box reset
+  serial_desk_release_count: "3"         # release frames sent after a hold
+  serial_desk_nudge_ms: "500"            # how long Nudge Up / Nudge Down hold the key
+  serial_desk_frame_period_ms: "10"      # handset heartbeat period
+  serial_desk_keypad_timeout_ms: "50"    # keypad considered silent after this
+  serial_desk_hold_ttl_ms: "500"         # an ESP-held key is dropped this long after its last refresh
+
+uart:
+  - id: desk_box_uart
+    rx_pin:
+      number: ${standing_desk_box_tx_pin}
+      inverted: ${standing_desk_box_tx_inverted}
+    tx_pin:
+      number: ${standing_desk_box_rx_pin}
+      inverted: ${standing_desk_box_rx_inverted}
+    baud_rate: 9600
+
+  - id: desk_keypad_uart
+    rx_pin:
+      number: ${standing_desk_keypad_tx_pin}
+      inverted: ${standing_desk_keypad_tx_inverted}
+    baud_rate: 9600
+    rx_buffer_size: 512
+    # For raw sniffing add a `debug:` block here, but note that at 100 frames/s
+    # the log output itself stalls the loop and causes RX overruns.
+
+text_sensor:
+  - platform: template
+    name: "Display Text"
+    icon: "mdi:numeric"
+    entity_category: "diagnostic"
+    update_interval: 1s
+    lambda: return id(desk_height)->take_display_text();
+
+binary_sensor:
+  - platform: template
+    name: "Keypad Connected"
+    entity_category: "diagnostic"
+    icon: "mdi:keyboard-outline"
+    lambda: return id(desk_keypad_alive);
+  - platform: template
+    name: "Box Standby"
+    entity_category: "diagnostic"
+    icon: "mdi:sleep"
+    lambda: return id(desk_box_standby);
+  # Level present on the backlight line (through the level shifter). Input
+  # only: the ESP must never drive this line.
+  - platform: gpio
+    id: desk_backlight
+    name: "Display Backlight"
+    entity_category: "diagnostic"
+    icon: "mdi:lightbulb-on-outline"
+    pin:
+      number: ${standing_desk_backlight_pin}
+      mode: { input: true }
+
+globals:
+  - id: desk_keypad_alive
+    type: bool
+    initial_value: "false"
+  - id: desk_move_deadline
+    type: uint32_t
+    initial_value: "0"
+  - id: desk_move_up
+    type: bool
+    initial_value: "false"
+  - id: desk_press_deadline
+    type: uint32_t
+    initial_value: "0"
+  - id: desk_keypad_last_key
+    type: uint8_t
+    initial_value: "0"
+  - id: desk_box_standby
+    type: bool
+    initial_value: "false"
+
+# Keypad -> box line. It is run by a dedicated task
+# (components/standing_desk_height/cb01_box_stream.h), not by the main loop.
+# The task sends one frame to the box every 10 ms, always: the idle frame,
+# unless a key is held on the keypad or pressed by the ESP (desk_send_cmd).
+# During OTA and restarts it holds the line low instead.
+# This interval mirrors the task's state and the box's standby state
+# ("8.8.8." on the display stream) into entities and the log.
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          auto &stream = standing_desk_height::cb01_box_stream();
+          bool standby = id(desk_height)->display_stream_active() &&
+                         strcmp(id(desk_height)->get_display_text(), "8.8.8.") == 0;
+          if (standby != id(desk_box_standby)) {
+            ESP_LOGD("desk_relay", standby ? "box in standby (8.8.8.)" : "box awake");
+            id(desk_box_standby) = standby;
+          }
+          bool alive = stream.keypad_alive();
+          if (alive != id(desk_keypad_alive)) {
+            ESP_LOGD("desk_relay", alive ? "keypad awake" : "keypad silent");
+            id(desk_keypad_alive) = alive;
+          }
+          uint8_t key = stream.keypad_key();
+          if (key != id(desk_keypad_last_key)) {
+            ESP_LOGD("desk_relay", "keypad key %02X", key);
+            id(desk_keypad_last_key) = key;
+          }
+
+sensor:
+  - platform: standing_desk_height
+    id: desk_height
+    name: ${desk_height_name}
+    unit_of_measurement: ${standing_desk_height_units}
+    variant: ${standing_desk_variant}
+    inch_range:
+      - ${standing_desk_display_min_in}
+      - ${standing_desk_display_max_in}
+    cm_range:
+      - ${standing_desk_display_min_cm}
+      - ${standing_desk_display_max_cm}
+    uart_id: desk_box_uart
+  # Longest pause between two frames sent to the box in the last 10 s (line-low
+  # periods are not counted). Should sit at the frame period (10 ms).
+  - platform: template
+    name: "Box Frame Max Gap"
+    entity_category: "diagnostic"
+    unit_of_measurement: "ms"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: return standing_desk_height::cb01_box_stream().take_max_gap_ms();
+
+script:
+  # Hold a key towards the box: the stream task sends this frame every period
+  # for the next ${serial_desk_hold_ttl_ms} ms, so a held key needs this called
+  # repeatedly and is released by itself if the main loop stalls. The release
+  # frame (or an empty command) drops back to idle frames at once.
+  - id: desk_send_cmd
+    mode: queued
+    max_runs: 4
+    parameters:
+      cmd: string
+    then:
+      - lambda: |-
+          auto &stream = standing_desk_height::cb01_box_stream();
+          if (cmd == "${serial_desk_cmd_release}") {
+            stream.release();
+            return;
+          }
+          auto frame = standing_desk_height::parse_hex_bytes(cmd.c_str());
+          if (!frame.empty())
+            stream.hold(frame, ${serial_desk_hold_ttl_ms});
+
+  # Emulate a key tap: repeat the key frame at the keypad cadence for hold_ms,
+  # then send release frames.
+  - id: desk_press
+    mode: queued
+    parameters:
+      cmd: string
+      hold_ms: int
+    then:
+      - lambda: id(desk_press_deadline) = millis() + hold_ms;
+      - while:
+          condition:
+            lambda: return (int32_t) (id(desk_press_deadline) - millis()) > 0;
+          then:
+            - script.execute:
+                id: desk_send_cmd
+                cmd: !lambda return cmd;
+            - delay: ${serial_desk_cmd_repeat_ms}
+      - repeat:
+          count: ${serial_desk_release_count}
+          then:
+            - script.execute:
+                id: desk_send_cmd
+                cmd: "${serial_desk_cmd_release}"
+            - delay: ${serial_desk_cmd_repeat_ms}
+
+  # "Hold" up or down until the desk is stop_early short of the target, then
+  # release and let it coast. The direction is latched at the start, so a
+  # coast past the target never turns into a reverse move (hunting).
+  - id: desk_move_to
+    mode: restart
+    parameters:
+      target: float
+    then:
+      - if:
+          condition:
+            lambda: return id(desk_height)->get_last_read() < 0;
+          then:
+            - logger.log:
+                level: WARN
+                format: "Desk height unknown; not moving"
+          else:
+            - if:
+                condition:
+                  lambda: return fabsf(id(desk_height)->get_last_read() - target) > ${standing_desk_height_tolerance};
+                then:
+                  - lambda: |-
+                      id(desk_move_up) = id(desk_height)->get_last_read() < target;
+                      id(desk_move_deadline) = millis() + ${standing_desk_move_timeout_ms};
+                  - while:
+                      condition:
+                        lambda: |-
+                          float h = id(desk_height)->get_last_read();
+                          bool short_of_target = id(desk_move_up) ? h < target - ${standing_desk_stop_early}
+                                                                  : h > target + ${standing_desk_stop_early};
+                          return short_of_target && (int32_t) (id(desk_move_deadline) - millis()) > 0;
+                      then:
+                        - script.execute:
+                            id: desk_send_cmd
+                            cmd: !lambda |-
+                              return std::string(id(desk_move_up) ? "${serial_desk_cmd_up}" : "${serial_desk_cmd_down}");
+                        - delay: ${serial_desk_cmd_repeat_ms}
+                  - repeat:
+                      count: ${serial_desk_release_count}
+                      then:
+                        - script.execute:
+                            id: desk_send_cmd
+                            cmd: "${serial_desk_cmd_release}"
+                        - delay: ${serial_desk_cmd_repeat_ms}
+
+number:
+  - platform: template
+    id: target_desk_height
+    name: ${target_desk_height_name}
+    unit_of_measurement: ${standing_desk_height_units}
+    restore_value: true
+    optimistic: true
+    min_value: ${standing_desk_min_height}
+    max_value: ${standing_desk_max_height}
+    step: 0.1
+    set_action:
+      then:
+        - script.execute:
+            id: desk_move_to
+            target: !lambda return x;
+
+button:
+  - platform: template
+    id: recall_preset_1
+    name: "Preset 1"
+    icon: "mdi:numeric-1-box"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m1}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    id: recall_preset_2
+    name: "Preset 2"
+    icon: "mdi:numeric-2-box"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m2}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    id: recall_preset_3
+    name: "Preset 3"
+    icon: "mdi:numeric-3-box"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m3}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    id: recall_preset_4
+    name: "Preset 4"
+    icon: "mdi:numeric-4-box"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m4}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    name: "Set Preset 1"
+    entity_category: "config"
+    icon: "mdi:numeric-1-box-multiple"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m}"
+          hold_ms: ${serial_desk_press_ms}
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m1}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    name: "Set Preset 2"
+    entity_category: "config"
+    icon: "mdi:numeric-2-box-multiple"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m}"
+          hold_ms: ${serial_desk_press_ms}
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m2}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    name: "Set Preset 3"
+    entity_category: "config"
+    icon: "mdi:numeric-3-box-multiple"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m}"
+          hold_ms: ${serial_desk_press_ms}
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m3}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    name: "Set Preset 4"
+    entity_category: "config"
+    icon: "mdi:numeric-4-box-multiple"
+    on_press:
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m}"
+          hold_ms: ${serial_desk_press_ms}
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_m4}"
+          hold_ms: ${serial_desk_press_ms}
+  - platform: template
+    name: "Nudge Up"
+    icon: "mdi:arrow-up-bold"
+    on_press:
+      - script.stop: desk_move_to
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_up}"
+          hold_ms: ${serial_desk_nudge_ms}
+  - platform: template
+    name: "Nudge Down"
+    icon: "mdi:arrow-down-bold"
+    on_press:
+      - script.stop: desk_move_to
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_down}"
+          hold_ms: ${serial_desk_nudge_ms}
+  - platform: template
+    name: "Reset Desk"
+    icon: "mdi:restore"
+    entity_category: "config"
+    on_press:
+      - script.stop: desk_move_to
+      - logger.log:
+          level: INFO
+          format: "Desk reset: holding DOWN for ${serial_desk_reset_hold_ms} ms"
+      - script.execute:
+          id: desk_press
+          cmd: "${serial_desk_cmd_down}"
+          hold_ms: ${serial_desk_reset_hold_ms}
+  - platform: template
+    name: "Stop"
+    icon: "mdi:stop"
+    entity_category: "config"
+    on_press:
+      - script.stop: desk_move_to
+      - script.execute:
+          id: desk_send_cmd
+          cmd: "${serial_desk_cmd_release}"

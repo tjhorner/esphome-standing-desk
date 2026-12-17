@@ -11,6 +11,8 @@ const LogString *decoder_variant_to_string(DecoderVariant variant) {
       return LOG_STR("uplift");
     case DECODER_VARIANT_OMNIDESK:
       return LOG_STR("omnidesk");
+    case DECODER_VARIANT_CB01:
+      return LOG_STR("cb01");
     default:
       return LOG_STR("unknown");
   }

@@ -29,7 +29,7 @@ substitutions:
   # Optional (defaults shown)
   desk_height_name: "Desk Height"
   target_desk_height_name: "Target Desk Height"
-  standing_desk_variant: "auto" # jarvis, uplift, or omnidesk
+  standing_desk_variant: "auto" # jarvis, uplift, omnidesk, or cb01
 ```
 
 This will expose two entities:
@@ -38,6 +38,10 @@ This will expose two entities:
 - `number.target_desk_height`: The target height of the desk. This is an input and can be set from Home Assistant, or elsewhere in your config using `id(target_desk_height)`
 
 I also created pre-made configs to use with various common standing desk brands. Check those out in the [`configs/desks`](configs/desks/README.md) directory.
+
+### Desks with a Serial Keypad
+
+Some control boxes (so far the AOKE WP-CB01) have no button lines: the keypad sends its key presses to the box over UART, and the box needs that stream continuously. For those, use `configs/template-serial.yaml` instead of `configs/template.yaml`. It requires an ESP32, which sits between the keypad and the box. See [`configs/desks`](configs/desks/README.md#aoke-wp-cb01) for details.
 
 ### External Component
 

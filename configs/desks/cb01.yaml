@@ -1,0 +1,109 @@
+# AOKE WP-CB01 control box + WP-H01 keypad (M, 1-4, up, down) driven from an
+# Upsy Desky (ESP32) through two custom cables. Use with
+# configs/template-serial.yaml, not configs/template.yaml; see
+# configs/example-cb01.yaml for a complete device config.
+#
+# Keypad port: 10P10C (RJ50). Positions numbered 0-9 looking at the plug.
+# In 1-based terms add one: e.g. position 8 here is "pin 9" in the
+# tjhorner/upsy-desky#43 report, which also found +5V there and GND on "pin 6".
+# Only SIX conductors: positions 1, 2, 4, 5, 7, 8 (0, 3, 6, 9 empty).
+# Map from logic-analyzer captures (ground on pos 5):
+#   pos 1  box -> keypad display stream. 9600 8N1, normal polarity (idle high),
+#          one 5-byte frame every 10 ms: 5A d1 d2 d3 sum; sum=(d1+d2+d3)&FF;
+#          d = 7-seg bitmap, bit7 = decimal point right of that digit.
+#          Status text uses the same frames: "S-1" (preset stored), "AST"
+#          (reset not finished: hold down at the bottom), "E04" (AOKE sheet:
+#          "damaged handset connection").
+#   pos 2  keypad -> box commands. 9600 8N1, normal polarity (idle high), one
+#          5-byte frame every 10 ms while awake, streams continuously:
+#            A5 00 key ~key FF      (key ^ byte4 == FF)
+#          key bitmask: M=01 1=02 2=04 3=08 4=10 up=20 down=40; 00 = released.
+#          Tapping a number key shows the stored height and moves there;
+#          M then a number stores ("S-1" on the display).
+#          Awake, the box REQUIRES this stream: with the line idle and no
+#          frames for more than 100 ms it shows E04, and after about 0.4 s it
+#          drives the desk UP until frames return. The firmware therefore
+#          generates the stream itself and never lets the line sit idle; see
+#          components/standing_desk_height/cb01_box_stream.h.
+#          Standby: about 18 minutes after the last activity the box sends
+#          "8.8.8." (FF FF FF) on the display stream and the keypad stops
+#          transmitting at the same moment, until a physical key is pressed.
+#          "8.8.8." is therefore a state, not a height. Holding this line low
+#          also produces "8.8.8." and a silent keypad.
+#   pos 4  box -> keypad BACKLIGHT/LAMP supply: the box drives it high for the
+#          whole duration of any key press. Pass it straight through on the
+#          same RJ45 pin in both cables; NEVER drive it from the ESP (an ESP
+#          output holding it low shorts the box's driver: dim display + E04).
+#          Sensed on GPIO19 as "Display Backlight".
+#   pos 5  GND.
+#   pos 7  pulled-up line (pull-up is on the keypad side; box side reads 0.6 V
+#          when open). Never active. Keypad, display and movement all work
+#          with it disconnected. OPTIONAL, leave it out of the cables.
+#   pos 8  +5V rail (holds 5 V into a 1k load).
+# Nothing on this connector is inverted. Take the analyzer ground from pos 5:
+# measured against one of the UART lines everything looks inverted or gated.
+#
+# Upsy Desky facts (from the KiCad PCB, tjhorner/upsy-desky):
+#   * Both RJ45 jacks are wired in parallel: pin N on one jack IS pin N on the other.
+#   * RJ45 pin -> GPIO:  1->18  2->17  3=GND  4->16  5=+5V  6->19  7->21  8->22
+#   * Every signal pin goes through a 2N7002 bidirectional level shifter with a
+#     10k pull-up to 3.3V (ESP side) and 10k pull-up to +5V (desk side), so any
+#     of them can be UART RX, UART TX (open-drain, 5V idle) or a button line.
+#
+# Cables (Upsy Desky RJ45 pin <-> CB01 RJ50 position). Two cables: keypad side
+# and box side, each RJ45 into the Upsy Desky and RJ50 at the far end. The
+# keypad's TX must reach the ESP only, never the box directly. Colors are T568B
+# for a cut Ethernet patch lead (T568A swaps the orange and green pairs).
+#
+#   RJ45  T568B color   GPIO    CB01 pos  signal               keypad cable  box cable
+#   1     white/orange  18      1         display stream       yes           yes
+#   2     orange        17      2         keypad TX            yes           --
+#   3     white/green   GND     5         GND                  yes           yes
+#   4     blue          16      2         box RX (ESP TX)      --            yes
+#   5     white/blue    +5V     8         +5V                  yes           yes
+#   6     green         19      4         backlight supply     yes           yes
+#   7     white/brown   21      --        spare                --            --
+#   8     brown         22      --        spare                --            --
+substitutions:
+  standing_desk_variant: "cb01"
+
+  # The display's travel limits in both of the units it can be set to. Readings
+  # are recognised by range and converted to standing_desk_height_units.
+  standing_desk_display_min_in: "24.5"
+  standing_desk_display_max_in: "51.5"
+  standing_desk_display_min_cm: "66.0"
+  standing_desk_display_max_cm: "131"
+
+  # What Home Assistant gets. The four values below are in this unit.
+  standing_desk_height_units: "in"
+  standing_desk_min_height: "24.5"
+  standing_desk_max_height: "51.5"
+  # The desk coasts about 0.5 in after the key is released. Raise if it
+  # overshoots, lower if it stops short.
+  standing_desk_stop_early: "0.5"
+  standing_desk_height_tolerance: "0.3"
+  # For centimetres, override all five in your own substitutions:
+  #   standing_desk_height_units: "cm"
+  #   standing_desk_min_height: "66.0"
+  #   standing_desk_max_height: "131"
+  #   standing_desk_stop_early: "1.3"
+  #   standing_desk_height_tolerance: "0.8"
+
+  standing_desk_box_tx_pin: "18"      # RJ45 pin 1
+  standing_desk_keypad_tx_pin: "17"   # RJ45 pin 2
+  standing_desk_box_rx_pin: "16"      # RJ45 pin 4
+  standing_desk_backlight_pin: "19"   # RJ45 pin 6: box->keypad backlight line, sensed only
+  standing_desk_box_tx_inverted: "false"
+  standing_desk_box_rx_inverted: "false"
+  standing_desk_keypad_tx_inverted: "false"
+
+  # Keypad -> box frames as hex strings.
+  serial_desk_cmd_up: "A5 00 20 DF FF"
+  serial_desk_cmd_down: "A5 00 40 BF FF"
+  serial_desk_cmd_m: "A5 00 01 FE FF"
+  serial_desk_cmd_release: "A5 00 00 FF FF"
+  serial_desk_cmd_m1: "A5 00 02 FD FF"
+  serial_desk_cmd_m2: "A5 00 04 FB FF"
+  serial_desk_cmd_m3: "A5 00 08 F7 FF"
+  serial_desk_cmd_m4: "A5 00 10 EF FF"
+  serial_desk_cmd_repeat_ms: "10ms"   # keypad cadence while a key is held
